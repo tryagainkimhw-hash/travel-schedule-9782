@@ -1,0 +1,75 @@
+rules_version = '2';
+
+// 여행 스케줄 — Firestore 보안 규칙
+// Firebase 콘솔 > Firestore Database > 규칙 탭에 이 내용을 그대로 붙여넣고 [게시]를 누르세요.
+//
+// 핵심: 한 여행의 멤버는 최대 2명. 멤버만 여행·일정을 읽고 쓸 수 있습니다.
+// 초대 코드를 아는 사람만, 자리가 남아 있을 때, 자기 자신만 멤버로 추가할 수 있습니다.
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function tripDoc(tripId) {
+      return get(/databases/$(database)/documents/trips/$(tripId));
+    }
+
+    function isMember(tripId) {
+      return signedIn() && request.auth.uid in tripDoc(tripId).data.memberIds;
+    }
+
+    // 초대 코드 → 여행 ID. 코드를 아는 사람만 한 건씩 읽을 수 있고 목록 조회는 불가.
+    match /invites/{code} {
+      allow get: if signedIn();
+      allow list: if false;
+      allow create: if signedIn()
+        && request.resource.data.createdBy == request.auth.uid
+        && request.auth.uid in getAfter(/databases/$(database)/documents/trips/$(request.resource.data.tripId)).data.memberIds;
+      allow delete: if signedIn() && isMember(resource.data.tripId);
+    }
+
+    match /trips/{tripId} {
+      allow read: if signedIn() && request.auth.uid in resource.data.memberIds;
+
+      allow create: if signedIn()
+        && request.resource.data.ownerId == request.auth.uid
+        && request.resource.data.memberIds == [request.auth.uid];
+
+      // 멤버의 수정: 멤버를 새로 넣을 수는 없고(빼기만 가능), 소유자는 항상 남아 있어야 함.
+      // 다른 멤버를 빼는 건 소유자만, 본인이 나가는 건 누구나.
+      allow update: if signedIn()
+        && request.auth.uid in resource.data.memberIds
+        && request.resource.data.ownerId == resource.data.ownerId
+        && resource.data.ownerId in request.resource.data.memberIds
+        && resource.data.memberIds.hasAll(request.resource.data.memberIds)
+        && (
+          request.resource.data.memberIds.size() == resource.data.memberIds.size()
+          || request.auth.uid == resource.data.ownerId
+          || request.resource.data.memberIds == resource.data.memberIds.removeAll([request.auth.uid])
+        );
+
+      // 초대 코드로 참여: 자리가 남아 있을 때(2명 미만) 자기 자신만 추가.
+      allow update: if signedIn()
+        && !(request.auth.uid in resource.data.memberIds)
+        && resource.data.memberIds.size() < 2
+        && request.resource.data.memberIds == resource.data.memberIds.concat([request.auth.uid])
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['memberIds', 'members', 'joinCode', 'updatedAt'])
+        && exists(/databases/$(database)/documents/invites/$(request.resource.data.joinCode))
+        && get(/databases/$(database)/documents/invites/$(request.resource.data.joinCode)).data.tripId == tripId;
+
+      allow delete: if signedIn() && request.auth.uid == resource.data.ownerId;
+
+      match /items/{itemId} {
+        allow read, write: if isMember(tripId);
+      }
+
+      match /activity/{activityId} {
+        allow read: if isMember(tripId);
+        allow create: if isMember(tripId) && request.resource.data.uid == request.auth.uid;
+      }
+    }
+  }
+}
